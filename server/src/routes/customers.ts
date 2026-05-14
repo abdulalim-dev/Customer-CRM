@@ -1,22 +1,25 @@
 import { Router, Request, Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
-import { mockDbUtils } from '../config/mockDb';
+import { getPool } from '../config/db';
+import { ICustomer, IOrder } from '../models/Customer';
 
 const router = Router();
 
-// Try to load MongoDB models, fall back to mock DB if not available
-let Customer: any = null;
-let useMongoDB = false;
-
-try {
-  const mongoose = require('mongoose');
-  if (mongoose.connection.readyState === 1) {
-    Customer = require('../models/Customer').Customer;
-    useMongoDB = true;
+// Helper to parse orders JSON
+const parseOrders = (ordersData: string | IOrder[]): IOrder[] => {
+  if (!ordersData) return [];
+  if (Array.isArray(ordersData)) return ordersData;
+  try {
+    return JSON.parse(ordersData);
+  } catch {
+    return [];
   }
-} catch (e) {
-  // MongoDB not available, use mock DB
-}
+};
+
+// Helper to serialize orders to JSON
+const serializeOrders = (orders: IOrder[]): string => {
+  return JSON.stringify(orders);
+};
 
 export const customerRoutes = (): Router => {
   // Apply auth middleware to all customer routes
@@ -25,16 +28,15 @@ export const customerRoutes = (): Router => {
   // GET all customers
   router.get('/', async (req: Request, res: Response): Promise<void> => {
     try {
-      if (useMongoDB) {
-        const customers = await Customer.find().sort({ createdAt: -1 });
-        res.json(customers);
-      } else {
-        // Use mock database
-        const customers = mockDbUtils.findAll().sort((a, b) => 
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        );
-        res.json(customers);
-      }
+      const pool = getPool();
+      const [rows] = await pool.query('SELECT * FROM customers ORDER BY createdAt DESC');
+      
+      const customers = (rows as any[]).map(row => ({
+        ...row,
+        orders: parseOrders(row.orders || '[]'),
+      }));
+      
+      res.json(customers);
     } catch (error) {
       console.error('Get customers error:', error);
       res.status(500).json({ error: 'Failed to fetch customers' });
@@ -44,21 +46,21 @@ export const customerRoutes = (): Router => {
   // GET single customer
   router.get('/:id', async (req: Request, res: Response): Promise<void> => {
     try {
-      if (useMongoDB) {
-        const customer = await Customer.findOne({ id: req.params.id });
-        if (!customer) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-        res.json(customer);
-      } else {
-        const customer = mockDbUtils.findById(req.params.id);
-        if (!customer) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-        res.json(customer);
+      const pool = getPool();
+      const [rows] = await pool.query('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+      
+      if ((rows as any[]).length === 0) {
+        res.status(404).json({ error: 'Customer not found' });
+        return;
       }
+      
+      const row = (rows as any[])[0];
+      const customer = {
+        ...row,
+        orders: parseOrders(row.orders || '[]'),
+      };
+      
+      res.json(customer);
     } catch (error) {
       console.error('Get customer error:', error);
       res.status(500).json({ error: 'Failed to fetch customer' });
@@ -82,36 +84,40 @@ export const customerRoutes = (): Router => {
       }
 
       const customerId = Math.random().toString(36).substr(2, 9);
+      const now = new Date().toISOString();
 
-      if (useMongoDB) {
-        const customer = new Customer({
-          id: customerId,
+      const pool = getPool();
+      await pool.query(
+        `INSERT INTO customers (id, name, phone, email, fb, city, division, orders, createdAt, updatedAt) 
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          customerId,
           name,
           phone,
-          email,
-          fb,
-          city,
-          division,
-          orders,
-        });
-        await customer.save();
-        res.status(201).json(customer);
-      } else {
-        const customer = {
-          id: customerId,
-          name,
-          phone,
-          email: email || '',
-          fb: fb || '',
-          city: city || '',
-          division: division || '',
-          orders,
-          createdAt: new Date(),
-          updatedAt: new Date()
-        } as any;
-        mockDbUtils.create(customer);
-        res.status(201).json(customer);
-      }
+          email || '',
+          fb || '',
+          city || '',
+          division || '',
+          serializeOrders(orders),
+          now,
+          now,
+        ]
+      );
+
+      const customer: ICustomer = {
+        id: customerId,
+        name,
+        phone,
+        email: email || '',
+        fb: fb || '',
+        city: city || '',
+        division: division || '',
+        orders,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      res.status(201).json(customer);
     } catch (error) {
       console.error('Create customer error:', error);
       res.status(500).json({ error: 'Failed to create customer' });
@@ -123,40 +129,67 @@ export const customerRoutes = (): Router => {
     try {
       const { name, phone, email, fb, city, division, orders } = req.body;
 
-      if (useMongoDB) {
-        const customer = await Customer.findOne({ id: req.params.id });
-        if (!customer) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-
-        if (name) customer.name = name;
-        if (phone) customer.phone = phone;
-        if (email !== undefined) customer.email = email;
-        if (fb !== undefined) customer.fb = fb;
-        if (city !== undefined) customer.city = city;
-        if (division !== undefined) customer.division = division;
-        if (orders) customer.orders = orders;
-
-        await customer.save();
-        res.json(customer);
-      } else {
-        const updates: any = {};
-        if (name) updates.name = name;
-        if (phone) updates.phone = phone;
-        if (email !== undefined) updates.email = email;
-        if (fb !== undefined) updates.fb = fb;
-        if (city !== undefined) updates.city = city;
-        if (division !== undefined) updates.division = division;
-        if (orders) updates.orders = orders;
-
-        const customer = mockDbUtils.update(req.params.id, updates);
-        if (!customer) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-        res.json(customer);
+      const pool = getPool();
+      
+      // Check if customer exists
+      const [rows] = await pool.query('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+      if ((rows as any[]).length === 0) {
+        res.status(404).json({ error: 'Customer not found' });
+        return;
       }
+
+      const updates: string[] = [];
+      const values: any[] = [];
+
+      if (name) {
+        updates.push('name = ?');
+        values.push(name);
+      }
+      if (phone) {
+        updates.push('phone = ?');
+        values.push(phone);
+      }
+      if (email !== undefined) {
+        updates.push('email = ?');
+        values.push(email);
+      }
+      if (fb !== undefined) {
+        updates.push('fb = ?');
+        values.push(fb);
+      }
+      if (city !== undefined) {
+        updates.push('city = ?');
+        values.push(city);
+      }
+      if (division !== undefined) {
+        updates.push('division = ?');
+        values.push(division);
+      }
+      if (orders) {
+        updates.push('orders = ?');
+        values.push(serializeOrders(orders));
+      }
+
+      if (updates.length > 0) {
+        updates.push('updatedAt = ?');
+        values.push(new Date().toISOString());
+        values.push(req.params.id);
+
+        await pool.query(
+          `UPDATE customers SET ${updates.join(', ')} WHERE id = ?`,
+          values
+        );
+      }
+
+      // Fetch updated customer
+      const [updatedRows] = await pool.query('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+      const row = (updatedRows as any[])[0];
+      const customer = {
+        ...row,
+        orders: parseOrders(row.orders || '[]'),
+      };
+
+      res.json(customer);
     } catch (error) {
       console.error('Update customer error:', error);
       res.status(500).json({ error: 'Failed to update customer' });
@@ -166,21 +199,15 @@ export const customerRoutes = (): Router => {
   // DELETE customer
   router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
     try {
-      if (useMongoDB) {
-        const result = await Customer.deleteOne({ id: req.params.id });
-        if (result.deletedCount === 0) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-        res.json({ success: true, message: 'Customer deleted' });
-      } else {
-        const deleted = mockDbUtils.delete(req.params.id);
-        if (!deleted) {
-          res.status(404).json({ error: 'Customer not found' });
-          return;
-        }
-        res.json({ success: true, message: 'Customer deleted' });
+      const pool = getPool();
+      const [result] = await pool.query('DELETE FROM customers WHERE id = ?', [req.params.id]);
+
+      if ((result as any).affectedRows === 0) {
+        res.status(404).json({ error: 'Customer not found' });
+        return;
       }
+
+      res.json({ success: true, message: 'Customer deleted' });
     } catch (error) {
       console.error('Delete customer error:', error);
       res.status(500).json({ error: 'Failed to delete customer' });
@@ -197,27 +224,51 @@ export const customerRoutes = (): Router => {
         return;
       }
 
-      if (useMongoDB) {
-        const inserted = await Customer.insertMany(customersToImport);
-        res.status(201).json({
-          success: true,
-          count: inserted.length,
-          customers: inserted,
-        });
-      } else {
-        const inserted = customersToImport.map((c: any) => ({
+      const pool = getPool();
+      const now = new Date().toISOString();
+
+      const inserted: ICustomer[] = [];
+
+      for (const c of customersToImport) {
+        const customerId = c.id || Math.random().toString(36).substr(2, 9);
+        const customerData = {
           ...c,
-          id: c.id || Math.random().toString(36).substr(2, 9),
-          createdAt: new Date(),
-          updatedAt: new Date()
-        }));
-        inserted.forEach(c => mockDbUtils.create(c));
-        res.status(201).json({
-          success: true,
-          count: inserted.length,
-          customers: inserted,
+          id: customerId,
+          orders: serializeOrders(c.orders || []),
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await pool.query(
+          `INSERT INTO customers (id, name, phone, email, fb, city, division, orders, createdAt, updatedAt) 
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            customerId,
+            c.name,
+            c.phone,
+            c.email || '',
+            c.fb || '',
+            c.city || '',
+            c.division || '',
+            customerData.orders,
+            now,
+            now,
+          ]
+        );
+
+        inserted.push({
+          ...c,
+          id: customerId,
+          createdAt: now,
+          updatedAt: now,
         });
       }
+
+      res.status(201).json({
+        success: true,
+        count: inserted.length,
+        customers: inserted,
+      });
     } catch (error) {
       console.error('Batch import error:', error);
       res.status(500).json({ error: 'Failed to import customers' });
